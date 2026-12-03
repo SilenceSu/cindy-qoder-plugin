@@ -29,8 +29,8 @@ Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.j
 
 ```bash
 # 打包（.cindy 即 zip 包），产物输出到 release/ 目录
-python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.0.cindy','w',zipfile.ZIP_DEFLATED).write(
-  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','LICENSE'])"
+python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.1.cindy','w',zipfile.ZIP_DEFLATED).write(
+  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','LICENSE','assets/icon.png'])"
 ```
 
 ## 发布约定
@@ -60,10 +60,11 @@ CLI 定位顺序：`QODER_CLI_PATH` → `%APPDATA%\npm\node_modules\@qoder-ai\qo
 ## 目录结构
 
 ```
-ghost.json        插件清单（harness 声明、node 工作进程配置）
+ghost.json        插件清单（harness 声明、node 工作进程配置、图标）
+assets/icon.png   插件图标（Qoder 官方 logo，取自 qoder.com 站点引用的官方资源）
 main.js           电子脑：CLI 检测、模型探测、状态发布（浏览器沙箱）
 qoder-acp.cjs     ACP 引擎入口：定位 CLI、启动子进程、字节流转发（含远程工作区模式与错误分类）
-node/worker.cjs   Node 工作进程（detect / probeModels / accountStatus 等 RPC）
+node/worker.cjs   Node 工作进程（detect / probeModels / usage / accountStatus 等 RPC）
 settings.html/js  设置页：状态展示与手动刷新
 ```
 
