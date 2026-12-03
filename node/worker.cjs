@@ -1,0 +1,582 @@
+'use strict';
+
+// qoder-harness 主 worker —— JSON-RPC over stdio（CommonJS，只用 node: 内置模块）。
+// stdout 只写 JSON-RPC 行；日志一律走 stderr。
+// 方法：detect / probeModels / usage / accountStatus / echo。
+
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+
+const PKG_PATH = path.join('@qoder-ai', 'qodercli');
+const CLI_REL = path.join('bundle', 'qodercli.js');
+
+const FIND_TIMEOUT_MS = 10000;      // npm root -g 超时
+const STATUS_TIMEOUT_MS = 15000;    // qodercli status 超时
+const PROBE_TIMEOUT_MS = 30000;     // ACP 模型探测超时
+const PROBE_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_MODELS = 200;
+const MAX_TEXT = 200;
+// qodercli 要求 Node >= 20.18.1；不能用 process.execPath（打包版 Cindy.exe 关了 RunAsNode）
+const MIN_NODE = { major: 20, minor: 18 };
+
+let activeProbeChild = null;
+let activeProbeCwd = null;
+let resolvedNodeBin;
+
+function log(...args) {
+  const line = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+  try { process.stderr.write('[qoder-harness] ' + line + '\n'); } catch {}
+}
+
+function messageOf(e) {
+  return String((e && e.message) || e);
+}
+
+function clampText(value, max = MAX_TEXT) {
+  if (typeof value !== 'string') return undefined;
+  const s = value.trim();
+  if (!s) return undefined;
+  return s.length > max ? s.slice(0, max) : s;
+}
+
+function isFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
+// ---- 独立 node.exe 解析（不能用 process.execPath：打包版 Cindy.exe 关了 RunAsNode）----
+
+function nodeSatisfies(bin) {
+  try {
+    const out = spawnSync(bin, ['-v'], {
+      timeout: 5000,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    if (out.error || out.status !== 0) return false;
+    const m = /v(\d+)\.(\d+)\.(\d+)/.exec(String(out.stdout || ''));
+    if (!m) return false;
+    const major = Number(m[1]);
+    const minor = Number(m[2]);
+    return major > MIN_NODE.major
+      || (major === MIN_NODE.major && minor >= MIN_NODE.minor);
+  } catch {
+    return false;
+  }
+}
+
+function getNodeBinary() {
+  if (resolvedNodeBin) return resolvedNodeBin;
+  const candidates = [];
+  if (process.env.QODER_NODE_PATH) candidates.push(process.env.QODER_NODE_PATH);
+  if (process.platform === 'win32') {
+    try {
+      const out = spawnSync('where.exe', ['node'], {
+        timeout: 5000,
+        windowsHide: true,
+        encoding: 'utf8',
+      });
+      for (const line of String(out.stdout || '').split(/\r?\n/)) {
+        const t = line.trim();
+        if (t) candidates.push(t);
+      }
+    } catch {}
+    candidates.push('C:\\Program Files\\nodejs\\node.exe');
+  } else {
+    candidates.push('node');
+    candidates.push('/usr/local/bin/node');
+    candidates.push('/usr/bin/node');
+  }
+  candidates.push(process.execPath); // 最后兜底
+  for (const c of candidates) {
+    if (c && nodeSatisfies(c)) {
+      resolvedNodeBin = c;
+      return c;
+    }
+  }
+  return null;
+}
+
+// ---------------- CLI 定位 ----------------
+
+function readPackageVersion(startDir) {
+  let dir = startDir;
+  for (let i = 0; i < 6 && dir; i++) {
+    const pj = path.join(dir, 'package.json');
+    if (isFile(pj)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pj, 'utf8'));
+        if (pkg && typeof pkg.version === 'string' && pkg.version) return pkg.version;
+      } catch {}
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+function envCliCandidates() {
+  const out = [];
+  const raw = process.env.QODER_CLI_PATH;
+  if (raw && raw.trim()) {
+    const p = raw.trim();
+    if (isFile(p)) {
+      out.push(p);
+    } else {
+      out.push(path.join(p, CLI_REL));
+      out.push(path.join(p, 'qodercli.js'));
+    }
+  }
+  return out;
+}
+
+function defaultCliCandidates() {
+  const out = [];
+  const appData = process.env.APPDATA;
+  if (appData) out.push(path.join(appData, 'npm', 'node_modules', PKG_PATH, CLI_REL));
+  return out;
+}
+
+function npmRootGlobal(timeoutMs) {
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32';
+    const cmd = isWin ? (process.env.ComSpec || 'cmd.exe') : 'npm';
+    const args = isWin ? ['/d', '/s', '/c', 'npm root -g'] : ['root', '-g'];
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) {
+      log('npm root -g 启动失败:', messageOf(e));
+      resolve(null);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += String(d); });
+    child.stderr.on('data', (d) => { stderr += String(d); });
+    child.on('error', (e) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      log('npm root -g 失败:', messageOf(e));
+      resolve(null);
+    });
+    child.on('close', (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        if (stderr.trim()) log('npm root -g stderr:', stderr.trim().slice(0, 200));
+        resolve(null);
+        return;
+      }
+      const line = stdout.split(/\r?\n/).map((x) => x.trim()).find(Boolean);
+      resolve(line || null);
+    });
+  });
+}
+
+async function findCli() {
+  const candidates = [...envCliCandidates(), ...defaultCliCandidates()];
+  for (const cliJs of candidates) {
+    if (isFile(cliJs)) return { cliJs, version: readPackageVersion(path.dirname(cliJs)) };
+  }
+  const root = await npmRootGlobal(FIND_TIMEOUT_MS);
+  if (root) {
+    const cliJs = path.join(root, PKG_PATH, CLI_REL);
+    if (isFile(cliJs)) return { cliJs, version: readPackageVersion(path.dirname(cliJs)) };
+  }
+  return null;
+}
+
+// ---------------- qodercli status ----------------
+
+function parseStatusObject(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return null;
+  try {
+    const obj = JSON.parse(text);
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+  } catch {}
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    try {
+      const obj = JSON.parse(text.slice(start, end + 1));
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
+    } catch {}
+  }
+  return null;
+}
+
+// env: 传 process.env 或其副本；不修改调用方的 env
+function runStatus(cliJs, env, timeoutMs) {
+  return new Promise((resolve) => {
+    const nodeBin = getNodeBinary();
+    if (!nodeBin) {
+      log('no usable Node.js >= 20.18 found for qodercli status');
+      resolve(null);
+      return;
+    }
+    let child;
+    try {
+      child = spawn(nodeBin, [cliJs, 'status', '-o', 'json'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+        windowsHide: true,
+      });
+    } catch (e) {
+      log('status 启动失败:', messageOf(e));
+      resolve(null);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += String(d); });
+    child.stderr.on('data', (d) => { stderr += String(d); });
+    child.on('error', (e) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      log('status 进程错误:', messageOf(e));
+      resolve(null);
+    });
+    child.on('close', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const parsed = parseStatusObject(stdout);
+      if (parsed) { resolve(parsed); return; }
+      if (stderr.trim()) log('status stderr:', stderr.trim().slice(0, 300));
+      resolve(null);
+    });
+  });
+}
+
+function mapStatusToAccount(status) {
+  if (!status || !status.logged_in) return { state: 'signed-out' };
+  const identity = {};
+  const email = clampText(status.email);
+  const name = clampText(status.username);
+  if (email) identity.email = email;
+  if (name) identity.name = name;
+  const out = { state: 'signed-in', identity };
+  const plan = clampText(status.user_type);
+  if (plan) out.plan = plan;
+  return out;
+}
+
+// ---------------- 并发合并 ----------------
+
+const inflight = new Map();
+function dedupe(key, fn) {
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => fn())().finally(() => inflight.delete(key));
+  inflight.set(key, p);
+  return p;
+}
+
+// ---------------- RPC 方法 ----------------
+
+async function handleDetect() {
+  const cli = await findCli();
+  if (!cli) return { installed: false };
+  const status = await runStatus(cli.cliJs, process.env, STATUS_TIMEOUT_MS);
+  const account = status
+    ? {
+        loggedIn: !!status.logged_in,
+        username: clampText(status.username),
+        email: clampText(status.email),
+        userType: clampText(status.user_type),
+        orgId: clampText(status.org_id),
+      }
+    : null;
+  const out = { installed: true, cliPath: cli.cliJs };
+  if (cli.version) out.version = cli.version;
+  if (account) out.account = account;
+  return out;
+}
+
+function probeWithCli(cli) {
+  return new Promise((resolve, reject) => {
+    let cwd;
+    try {
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-probe-'));
+    } catch (e) {
+      reject(new Error('创建探测临时目录失败: ' + messageOf(e)));
+      return;
+    }
+
+    const nodeBin = getNodeBinary();
+    if (!nodeBin) {
+      reject(new Error('未找到可用的 Node.js >= 20.18（运行 qodercli --acp 需要）'));
+      return;
+    }
+    let child;
+    try {
+      child = spawn(nodeBin, [cli.cliJs, '--acp'], {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (e) {
+      rmRfRetry(cwd);
+      reject(new Error('启动 qodercli --acp 失败: ' + messageOf(e)));
+      return;
+    }
+    activeProbeChild = child;
+    activeProbeCwd = cwd;
+
+    let settled = false;
+    let stderrTail = '';
+    let nextId = 1;
+    const pending = new Map();
+    const overallTimer = setTimeout(() => finish(new Error('探测超时（30s）')), PROBE_TIMEOUT_MS);
+
+    // Windows 上子进程被 TerminateProcess 后 cwd 句柄稍晚才释放，同步重试几轮，
+    // 失败再交异步重试兜底；worker 被立即停掉时也能尽量不留临时目录。
+    function rmRfRetry(dir) {
+      for (let i = 0; i < 10; i++) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch {}
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } catch { break; }
+      }
+      let tries = 0;
+      const step = () => {
+        try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch {}
+        if (++tries < 8) setTimeout(step, 250);
+      };
+      setTimeout(step, 500);
+    }
+
+    function finish(err, result) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(overallTimer);
+      try { if (child.stdin) child.stdin.destroy(); } catch {}
+      try { child.kill(); } catch {}
+      activeProbeChild = null;
+      activeProbeCwd = null;
+      rmRfRetry(cwd);
+      if (err) {
+        if (stderrTail.trim()) log('probe stderr:', stderrTail.trim().slice(-600));
+        reject(err);
+      } else {
+        resolve(result);
+      }
+    }
+
+    child.stderr.on('data', (d) => { stderrTail = (stderrTail + String(d)).slice(-2000); });
+    child.on('error', (e) => finish(new Error('qodercli --acp 进程错误: ' + messageOf(e))));
+
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on('line', (raw) => {
+      const line = String(raw).trim();
+      if (!line) return;
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg && msg.id !== undefined && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(messageOf(msg.error.message) || ('error ' + msg.error.code)));
+        else entry.resolve(msg.result);
+      }
+      // 通知与 agent→client 请求一律忽略（探测不发 prompt）
+    });
+
+    function request(method, params, timeoutMs) {
+      return new Promise((res, rej) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          if (pending.has(id)) { pending.delete(id); rej(new Error('超时: ' + method)); }
+        }, timeoutMs);
+        pending.set(id, { resolve: res, reject: rej, timer });
+        const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+        try { child.stdin.write(payload + '\n'); }
+        catch (e) {
+          clearTimeout(timer);
+          pending.delete(id);
+          rej(new Error('写入失败: ' + messageOf(e)));
+        }
+      });
+    }
+
+    (async () => {
+      try {
+        await request('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+        }, 10000);
+        try {
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} }) + '\n');
+        } catch {}
+        const sn = await request('session/new', { cwd, mcpServers: [] }, 20000);
+        const result = sn || {};
+        const available = result.models && Array.isArray(result.models.availableModels)
+          ? result.models.availableModels
+          : [];
+        const availableModes = result.modes && Array.isArray(result.modes.availableModes)
+          ? result.modes.availableModes
+          : [];
+
+        const models = [];
+        const seen = new Set();
+        for (const m of available) {
+          if (!m || typeof m.modelId !== 'string' || !m.modelId) continue;
+          if (seen.has(m.modelId)) continue;
+          seen.add(m.modelId);
+          models.push({
+            id: m.modelId.slice(0, 256),
+            name: clampText(m.name) || m.modelId.slice(0, 256),
+            description: clampText(m.description),
+          });
+          if (models.length >= MAX_MODELS) break;
+        }
+        const modes = availableModes
+          .map((m) => {
+            if (typeof m === 'string') return m;
+            if (m && typeof m.id === 'string' && m.id) return m.id;
+            return null;
+          })
+          .filter(Boolean)
+          .slice(0, 50);
+
+        if (result.sessionId) {
+          try { await request('session/close', { sessionId: result.sessionId }, 3000); } catch {}
+        }
+        finish(null, { models, modes });
+      } catch (e) {
+        finish(new Error('模型探测失败: ' + messageOf(e)));
+      }
+    })();
+  });
+}
+
+let probeCache = null;
+let probeInFlight = null;
+
+function handleProbeModels() {
+  if (probeCache && Date.now() - probeCache.at < PROBE_CACHE_TTL_MS) {
+    return Promise.resolve(probeCache.result);
+  }
+  if (probeInFlight) return probeInFlight;
+  probeInFlight = (async () => {
+    const cli = await findCli();
+    if (!cli) return { models: [], modes: [], notInstalled: true };
+    return probeWithCli(cli);
+  })().then((result) => {
+    probeInFlight = null;
+    if (result && result.notInstalled) {
+      // 未安装：返回空列表但不缓存，装好后的下一次探测立即可用
+      return { models: [], modes: [] };
+    }
+    probeCache = { at: Date.now(), result };
+    return result;
+  }, (e) => {
+    probeInFlight = null;
+    throw e;
+  });
+  return probeInFlight;
+}
+
+async function handleUsage() {
+  return null; // v1：账号级用量接口未定（见 spec §5.6）
+}
+
+async function handleAccountStatus(params) {
+  const p = params || {};
+  const cli = await findCli();
+  if (!cli) return { state: 'signed-out' };
+  let env = process.env;
+  const accountDir = typeof p.accountDir === 'string' ? p.accountDir.trim() : '';
+  if (accountDir) {
+    env = Object.assign({}, process.env);
+    env.QODER_CONFIG_DIR = accountDir;
+  }
+  const status = await runStatus(cli.cliJs, env, STATUS_TIMEOUT_MS);
+  return mapStatusToAccount(status);
+}
+
+function handleEcho(params) {
+  return { text: String((params && params.text) || '') };
+}
+
+const METHODS = {
+  detect: (params) => dedupe('detect', () => handleDetect(params)),
+  probeModels: () => handleProbeModels(),
+  usage: (params) => handleUsage(params),
+  accountStatus: (params) => {
+    const dir = params && typeof params.accountDir === 'string' ? params.accountDir.trim() : '';
+    return dedupe('accountStatus:' + dir, () => handleAccountStatus(params));
+  },
+  echo: (params) => handleEcho(params),
+};
+
+// ---------------- JSON-RPC stdio 服务 ----------------
+
+function reply(message) {
+  process.stdout.write(JSON.stringify(message) + '\n');
+}
+
+function hasId(req) {
+  return req && req.id !== undefined;
+}
+
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const s = String(line).trim();
+  if (!s) return;
+  let req;
+  try {
+    req = JSON.parse(s);
+  } catch {
+    reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  if (!req || typeof req !== 'object' || typeof req.method !== 'string') {
+    if (hasId(req)) reply({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found' } });
+    return;
+  }
+  const handler = METHODS[req.method];
+  if (!handler) {
+    if (hasId(req)) reply({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found: ' + req.method } });
+    return;
+  }
+  Promise.resolve()
+    .then(() => handler(req.params && typeof req.params === 'object' ? req.params : {}))
+    .then((result) => {
+      if (hasId(req)) reply({ jsonrpc: '2.0', id: req.id, result });
+    })
+    .catch((e) => {
+      log('RPC', req.method, 'failed:', messageOf(e));
+      if (hasId(req)) {
+        reply({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: messageOf(e) } });
+      }
+    });
+});
+
+process.on('unhandledRejection', (e) => log('unhandledRejection:', messageOf(e)));
+process.on('uncaughtException', (e) => {
+  log('uncaughtException:', messageOf(e));
+  process.exit(1);
+});
+process.on('exit', () => {
+  try { if (activeProbeChild) activeProbeChild.kill(); } catch {}
+  try { if (activeProbeCwd) fs.rmSync(activeProbeCwd, { recursive: true, force: true }); } catch {}
+});
