@@ -1,0 +1,3 @@
+# 打包成品不进仓库，发布时作为 GitHub Release 附件上传
+release/
+*.cindy

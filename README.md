@@ -25,13 +25,18 @@ Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.j
 
 ## 安装
 
-在 Cindy 中安装本插件（`qoder-x.y.z.cindy` 包），或从源码打包：
+从 [Releases](https://github.com/SilenceSu/cindy-qoder-plugin/releases) 下载 `qoder-x.y.z.cindy`，在 Cindy 中安装；或从源码打包：
 
 ```bash
-# 打包（.cindy 即 zip 包）
-python -c "import zipfile,os; zipfile.ZipFile('qoder-0.1.0.cindy','w').write(
-  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md'])"
+# 打包（.cindy 即 zip 包），产物输出到 release/ 目录
+python -c "import zipfile; zipfile.ZipFile('release/qoder-1.0.0.cindy','w',zipfile.ZIP_DEFLATED).write(
+  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','LICENSE'])"
 ```
+
+## 发布约定
+
+- 打包成品 `.cindy` **不提交到 git 仓库**：统一放在 `release/` 目录（`.gitignore` 已排除 `release/` 与 `*.cindy`）；
+- 发布新版本：更新 `ghost.json` 的 `version` → 打包到 `release/qoder-<version>.cindy` → 提交推送代码 → 打 `v<version>` tag 并推送 → 在 GitHub Releases 上传 `release/` 下的 `.cindy` 安装包作为附件。
 
 安装后打开插件设置页，确认引擎检测为「已安装」并显示模型列表；账号、用量与模型开关在 **Cindy → 设置 → 模型供应商 → Qoder CLI** 中管理。
 
