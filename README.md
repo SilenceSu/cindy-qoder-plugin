@@ -2,6 +2,8 @@
 
 把本机安装的 [Qoder CLI](https://qoder.com) 作为 [Cindy](https://github.com/makecindy/cindy) 任务执行引擎的插件（ACP 转发）。
 
+**GitHub 仓库：** https://github.com/SilenceSu/cindy-qoder-plugin
+
 启用后，Cindy 任务由本机的 Qoder CLI 执行，**消耗 Qoder 订阅额度而非 Cindy AI 额度**，并可直接使用 Qoder 提供的模型（Qwen / Kimi / GLM / DeepSeek 等）。
 
 ## 工作原理
@@ -29,8 +31,8 @@ Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.j
 
 ```bash
 # 打包（.cindy 即 zip 包），产物输出到 release/ 目录
-python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.1.cindy','w',zipfile.ZIP_DEFLATED).write(
-  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','LICENSE','assets/icon.png'])"
+python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.2.cindy','w',zipfile.ZIP_DEFLATED).write(
+  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','README.en.md','LICENSE','assets/icon.png'])"
 ```
 
 ## 发布约定
