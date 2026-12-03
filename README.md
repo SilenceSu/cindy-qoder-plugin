@@ -9,7 +9,7 @@
 插件不实现任何模型逻辑，只做两件事：
 
 1. **引擎发现与状态发布**（`main.js`）：启动及收到刷新事件时检测本机 Qoder CLI、探测可用模型，通过 `PUT /harnesses` 把引擎状态发布给 Cindy；
-2. **ACP 字节流转发**（`qoder-acp.cjs`）：每个任务启动时定位 `qodercli`，用独立的 Node 进程运行 `qodercli --acp`，在 stdin/stdout 之间**原样转发 ACP JSON-RPC 字节流**（不做任何解析或改写），退出时确保管道排空、不丢最后一条消息。
+2. **ACP 字节流转发**（`qoder-acp.cjs`）：每个任务启动时定位 `qodercli`，用独立的 Node 进程运行 `qodercli --acp`，在 stdin/stdout 之间按行转发 ACP JSON-RPC 字节流：仅对命中分类的 error 响应注入 `error.data._meta.cindy` 错误分类元数据、对被 qodercli 包装成通用元工具的 MCP 工具调用做「还原」（真实工具名与顶层参数），其余消息原字节透传；退出时确保管道排空、不丢最后一条消息。远程工作区模式下（`--cindy-remote-workspace`）本次启动禁用全部内置工具，并让 agent 在空临时目录中启动。
 
 ```
 Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.js --acp ──> Qoder 云端
@@ -29,7 +29,7 @@ Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.j
 
 ```bash
 # 打包（.cindy 即 zip 包），产物输出到 release/ 目录
-python -c "import zipfile; zipfile.ZipFile('release/qoder-1.0.0.cindy','w',zipfile.ZIP_DEFLATED).write(
+python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.0.cindy','w',zipfile.ZIP_DEFLATED).write(
   ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','LICENSE'])"
 ```
 
@@ -53,15 +53,16 @@ CLI 定位顺序：`QODER_CLI_PATH` → `%APPDATA%\npm\node_modules\@qoder-ai\qo
 
 ## 已知限制
 
-- 不支持远程 / 客户机工作区（`--cindy-remote-workspace` / `--cindy-guest-workspace`），计划 M4 支持；
-- 转发为纯字节流，插件不解析、不改写 ACP 消息，因此 Qoder CLI 本身不支持的特性这里同样不支持。
+- 同账号远程工作区（`--cindy-remote-workspace`）：已支持。Cindy 同账号远程任务的项目文件在另一台电脑上，本机只贡献应用、登录与额度；引擎入口在本次启动禁用 Qoder CLI 的全部内置工具（`--tools ""`，不触碰用户全局配置），并让 agent 在空临时目录中启动、任务结束后清理；若检测到内置工具调用会立即终止任务（fail-closed）。任务改用 Cindy 在 session/new 中传入的 MCP 工具操作远程文件；
+- 跨账号 guest 工作区（`--cindy-guest-workspace`）：v1 不支持，传入即以非零退出码失败；
+- ACP 转发按行处理：仅对命中分类的 error 响应注入 `error.data._meta.cindy`（`usage-limit` / `auth-required` / `overloaded`）、对 qodercli 包装的 MCP 工具调用做还原，其余消息原字节透传，因此 Qoder CLI 本身不支持的特性这里同样不支持。
 
 ## 目录结构
 
 ```
 ghost.json        插件清单（harness 声明、node 工作进程配置）
 main.js           电子脑：CLI 检测、模型探测、状态发布（浏览器沙箱）
-qoder-acp.cjs     ACP 引擎入口：定位 CLI、启动子进程、字节流转发
+qoder-acp.cjs     ACP 引擎入口：定位 CLI、启动子进程、字节流转发（含远程工作区模式与错误分类）
 node/worker.cjs   Node 工作进程（detect / probeModels / accountStatus 等 RPC）
 settings.html/js  设置页：状态展示与手动刷新
 ```

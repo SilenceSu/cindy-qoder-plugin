@@ -44,12 +44,24 @@ async function fetchAccount() {
   }
 }
 
+// 用量查询：worker 侧带节流缓存，失败一律降级为 null，绝不抛错
+async function fetchUsage() {
+  try {
+    return await rpc('usage', { harnessId: HARNESS_ID }, 10000);
+  } catch (e) {
+    log('usage failed:', messageOf(e));
+    return null;
+  }
+}
+
 function buildEntry(detect, models) {
   const installed = !!(detect && detect.installed && !detect.detectError);
   const entry = { id: HARNESS_ID, available: installed, modes: MODES.slice(), accounts: { methods: [] } };
   if (installed) {
     if (detect.version) entry.version = String(detect.version).slice(0, 64);
     entry.models = Array.isArray(models) ? models : [];
+    // M4：支持同账号远程工作区（远程任务里入口会关掉 qodercli 自带工具，改用 Cindy 的 MCP 工具）
+    entry.remoteWorkspace = true;
   } else {
     entry.reason = 'not-installed';
     entry.message = INSTALL_CMD;
@@ -71,7 +83,7 @@ function broadcastStatus(data) {
   try { channel.postMessage({ type: 'qoder-status', data }); } catch {}
 }
 
-// 完整刷新：detect + probeModels + PUT /harnesses（models 为空也照常发布 available）
+// 完整刷新：detect + probeModels + usage + PUT /harnesses（models 为空也照常发布 available）
 async function refresh() {
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async () => {
@@ -91,7 +103,8 @@ async function refresh() {
         await putHarnesses(buildEntry(detect, models));
       }
       const account = installed ? await fetchAccount() : null;
-      const data = { detect, account, models, updatedAt: Date.now() };
+      const usage = await fetchUsage();
+      const data = { detect, account, usage, models, updatedAt: Date.now() };
       broadcastStatus(data);
       return data;
     } finally {
@@ -101,7 +114,7 @@ async function refresh() {
   return refreshInFlight;
 }
 
-// 轻量状态：detect + accountStatus（不探测模型、不发布）
+// 轻量状态：detect + accountStatus + usage（不探测模型、不发布）
 async function statusOnly() {
   const detect = await runDetect();
   const installed = !!(detect && detect.installed && !detect.detectError);
@@ -119,7 +132,8 @@ async function statusOnly() {
       if (!account.identity) delete account.identity;
     }
   }
-  return { detect, account, updatedAt: Date.now() };
+  const usage = await fetchUsage();
+  return { detect, account, usage, updatedAt: Date.now() };
 }
 
 channel.onmessage = (event) => {

@@ -6,6 +6,7 @@ const PLUGIN_ID = 'qoder';
 const CHANNEL_NAME = 'qoder-harness';
 const REQUEST_TIMEOUT_MS = 45000;
 const RETRY_INTERVAL_MS = 1200;
+const HINT_DEFAULT = '账号、用量与模型开关在 Cindy「设置 → 模型供应商 → Qoder CLI」中管理。';
 
 const $ = (id) => document.getElementById(id);
 const channel = new BroadcastChannel(CHANNEL_NAME);
@@ -93,6 +94,50 @@ function setInstall(state, version) {
   }
 }
 
+function formatResetDate(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return month + '-' + day;
+}
+
+function formatWindowMinutes(min) {
+  const hours = min / 60;
+  const text = Number.isInteger(hours) ? String(hours) : String(Math.round(hours * 10) / 10);
+  return text + ' 小时窗口';
+}
+
+// 把 worker 返回的 usage 快照渲染成一行文字；没有任何可展示项时返回 null（整行隐藏）
+function formatUsage(data) {
+  const usage = data.usage;
+  if (!usage || typeof usage !== 'object') return null;
+  const items = [];
+  const windows = Array.isArray(usage.windows) ? usage.windows : [];
+  for (const w of windows) {
+    if (!w || typeof w !== 'object') continue;
+    const pct = Number(w.remainingPercent);
+    if (!Number.isFinite(pct)) continue;
+    let text = String(w.label || '用量') + ' 剩余 ' + Math.round(pct) + '%';
+    if (w.resetsAt !== undefined && w.resetsAt !== null && w.resetsAt !== '') {
+      const reset = formatResetDate(Number(w.resetsAt));
+      if (reset) text += ' · ' + reset + ' 重置';
+    }
+    const minutes = Number(w.windowMinutes);
+    if (Number.isFinite(minutes) && minutes > 0) {
+      text += '（' + formatWindowMinutes(minutes) + '）';
+    }
+    items.push(text);
+  }
+  const balances = Array.isArray(usage.balances) ? usage.balances : [];
+  for (const b of balances) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.amount === undefined || b.amount === null || b.amount === '') continue;
+    items.push(String(b.amount) + (b.currency ? ' ' + String(b.currency) : ''));
+  }
+  return items.length ? items.join('；') : null;
+}
+
 function render(data) {
   const detect = data.detect || null;
   const account = data.account || null;
@@ -132,11 +177,30 @@ function render(data) {
     $('rowModels').hidden = true;
   }
 
+  // 用量：worker 暂未接入数据源时 usage 为 null，整行保持隐藏（不渲染占位噪音）
+  const usageText = formatUsage(data);
+  const rowUsage = $('rowUsage');
+  if (usageText) {
+    rowUsage.hidden = false;
+    $('usage').textContent = usageText;
+  } else {
+    rowUsage.hidden = true;
+  }
+
   const parts = [];
   if (detect && detect.detectError) parts.push('检测失败：' + detect.detectError);
   if (data.error) parts.push('出错：' + data.error);
   if (data.updatedAt) parts.push('上次检测 ' + new Date(data.updatedAt).toLocaleTimeString());
   showLine(parts.join(' · '), !!(detect && detect.detectError) || !!data.error);
+
+  // 提示语：未登录时把两个动作一次说全（终端登录 + 引擎管理入口），其余情况恢复默认文案
+  const hint = $('hint');
+  hint.classList.remove('warn');
+  if (showAccount && account && account.state === 'signed-out') {
+    hint.textContent = '请先在终端运行 qodercli login 登录；引擎与账号在 Cindy「设置 → 模型供应商 → Qoder CLI」中管理。';
+  } else {
+    hint.textContent = HINT_DEFAULT;
+  }
 }
 
 async function paintCached() {

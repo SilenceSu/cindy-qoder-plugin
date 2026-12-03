@@ -496,8 +496,79 @@ function handleProbeModels() {
   return probeInFlight;
 }
 
-async function handleUsage() {
-  return null; // v1：账号级用量接口未定（见 spec §5.6）
+// ---------------- 账号用量 ----------------
+//
+// v1 产品决策：账号级配额接口暂不可用。CLI 的 bearer token 保存在 WASM 加密的凭据文件里，
+// 我们不能读取或解密该文件；CLI 也没有 usage 子命令，因此当前拿不到任何数据。
+// 下列接口全部需要 bearer token，禁止尝试解密 CLI 凭据 store：
+//   GET /api/v2/quota/usage
+//   GET /api/v2/user/plan
+//   GET /sash/api/v2/me/usage
+//
+// 一旦有了数据源，probeAccountUsage(accountDir) 必须返回如下快照（无数据时返回 null）：
+//   {
+//     updatedAt: 1765400000000,                  // 快照时间（unix ms）
+//     windows: [                                 // 用量窗口，可为空数组
+//       {
+//         label: 'Weekly',                       // 窗口名
+//         remainingPercent: 80,                  // 剩余百分比 0-100
+//         resetsAt: 1765400000000,               // 可选：重置时间（unix ms）
+//         windowMinutes: 300,                    // 可选：窗口时长（分钟）
+//         models: ['qwen3-coder', ...],          // 可选：适用的模型
+//       },
+//     ],
+//     balances: [{ currency: 'CNY', amount: '12.30' }], // 金额用字符串，避免浮点误差
+//   }
+async function probeAccountUsage(accountDir) {
+  return null; // v1：无可用数据源（原因见上），接入后按上述快照返回
+}
+
+// 节流：活跃期短 TTL（5 分钟）+ 空闲期长冷却（60 分钟）。
+// 宿主侧（桌面、菜单栏、小组件、手机）可能高频触发 usage，必须合并并发探测、尽量少启动进程。
+const USAGE_ACTIVE_TTL_MS = 5 * 60 * 1000;      // 活跃期缓存有效期
+const USAGE_IDLE_TTL_MS = 60 * 60 * 1000;       // 空闲期缓存有效期（长冷却）
+const USAGE_ACTIVE_WINDOW_MS = 10 * 60 * 1000;  // 距上次调用不超过 10 分钟视为“活跃”
+const USAGE_NULL_TTL_MS = USAGE_ACTIVE_TTL_MS;  // null 结果只按短 TTL 缓存，避免接入数据源后长时间不可见
+
+// accountDir -> { lastAttemptAt, lastSuccessAt, lastActivityAt, cached }
+const usageThrottle = new Map();
+
+function usageStateFor(accountDir) {
+  let st = usageThrottle.get(accountDir);
+  if (!st) {
+    st = { lastAttemptAt: 0, lastSuccessAt: 0, lastActivityAt: 0, cached: null };
+    usageThrottle.set(accountDir, st);
+  }
+  return st;
+}
+
+async function handleUsage(params) {
+  const p = params || {};
+  // harnessId 从宽处理：v1 只有本 harness，不匹配时静默忽略、不报错
+  const dir = typeof p.accountDir === 'string' ? p.accountDir.trim() : '';
+  const st = usageStateFor(dir);
+  const now = Date.now();
+  // 用“上一次调用”的时间戳判断活跃：本次调用自身必然落在 10 分钟窗口内，不能先刷新再判断
+  const wasActive = st.lastActivityAt > 0 && now - st.lastActivityAt <= USAGE_ACTIVE_WINDOW_MS;
+  st.lastActivityAt = now; // 每次调用都刷新活跃时间戳
+
+  if (st.cached) {
+    const age = now - st.cached.at;
+    const ttl = st.cached.short
+      ? USAGE_NULL_TTL_MS
+      : (wasActive ? USAGE_ACTIVE_TTL_MS : USAGE_IDLE_TTL_MS);
+    if (age < ttl) return st.cached.result;
+  }
+
+  // 并发调用按 accountDir 合并；探测结果（含 null）写入缓存
+  return dedupe('usage:' + dir, async () => {
+    st.lastAttemptAt = Date.now();
+    const result = await probeAccountUsage(dir);
+    const empty = result === null || result === undefined;
+    st.cached = { at: Date.now(), short: empty, result: empty ? null : result };
+    if (!empty) st.lastSuccessAt = Date.now();
+    return st.cached.result;
+  });
 }
 
 async function handleAccountStatus(params) {
