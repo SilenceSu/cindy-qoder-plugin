@@ -2,7 +2,7 @@
 // 通过 BroadcastChannel 请电子脑（main.js）执行 detect / accountStatus / 刷新发布。
 
 const HARNESS_ID = 'qoder';
-const PLUGIN_ID = 'qoder-harness';
+const PLUGIN_ID = 'qoder';
 const CHANNEL_NAME = 'qoder-harness';
 const REQUEST_TIMEOUT_MS = 45000;
 const RETRY_INTERVAL_MS = 1200;

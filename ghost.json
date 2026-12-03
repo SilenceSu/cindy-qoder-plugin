@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "minCindyVersion": "0.1.155",
   "id": "qoder",
-  "name": "Qoder CLI Engine",
+  "name": "qoder",
   "description": "把本机安装的 Qoder CLI 作为 Cindy 任务执行引擎（ACP 转发，消耗 Qoder 订阅额度）",
   "whenToUse": "想让 Cindy 任务由本机安装的 Qoder CLI 执行、消耗 Qoder 订阅额度（而非 Cindy AI 额度）时找我；也用于把 Qoder 的模型（Qwen/Kimi/GLM/DeepSeek 等）用于编码任务",
   "version": "1.0.0",
