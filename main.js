@@ -5,7 +5,7 @@
 
 const HARNESS_ID = 'qoder';
 const MODES = ['default', 'acceptEdits', 'auto'];
-const INSTALL_CMD = 'npm install -g @qoder-ai/qodercli';
+const INSTALL_CMD = 'npm install -g @qoder-ai/qodercli（或使用 Qoder 官方 CLI 安装器）';
 const CHANNEL_NAME = 'qoder-harness';
 
 const channel = new BroadcastChannel(CHANNEL_NAME);
