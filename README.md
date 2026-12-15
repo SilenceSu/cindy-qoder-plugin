@@ -11,10 +11,10 @@
 插件不实现任何模型逻辑，只做两件事：
 
 1. **引擎发现与状态发布**（`main.js`）：启动及收到刷新事件时检测本机 Qoder CLI、探测可用模型，通过 `PUT /harnesses` 把引擎状态发布给 Cindy；
-2. **ACP 字节流转发**（`qoder-acp.cjs`）：每个任务启动时定位 `qodercli`，用独立的 Node 进程运行 `qodercli --acp`，在 stdin/stdout 之间按行转发 ACP JSON-RPC 字节流：仅对命中分类的 error 响应注入 `error.data._meta.cindy` 错误分类元数据、对被 qodercli 包装成通用元工具的 MCP 工具调用做「还原」（真实工具名与顶层参数），其余消息原字节透传；退出时确保管道排空、不丢最后一条消息。远程工作区模式下（`--cindy-remote-workspace`）本次启动禁用全部内置工具，并让 agent 在空临时目录中启动。
+2. **ACP 字节流转发**（`qoder-acp.cjs`）：每个任务启动时定位 `qodercli`，启动 `qodercli --acp`（npm 形态用独立 Node 进程运行 `bundle/qodercli.js`，官方安装器的原生形态直接执行），在 stdin/stdout 之间按行转发 ACP JSON-RPC 字节流：仅对命中分类的 error 响应注入 `error.data._meta.cindy` 错误分类元数据、对被 qodercli 包装成通用元工具的 MCP 工具调用做「还原」（真实工具名与顶层参数），其余消息原字节透传；退出时确保管道排空、不丢最后一条消息。远程工作区模式下（`--cindy-remote-workspace`）本次启动禁用全部内置工具，并让 agent 在空临时目录中启动。
 
 ```
-Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.js --acp ──> Qoder 云端
+Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> qodercli --acp ──> Qoder 云端
 ```
 
 ## 前置要求
@@ -22,17 +22,24 @@ Cindy ──stdin/stdout──> qoder-acp.cjs ──spawn──> node qodercli.j
 | 依赖 | 说明 |
 |---|---|
 | Cindy | ≥ 0.1.155 |
-| Qoder CLI | `npm install -g @qoder-ai/qodercli`，并在终端运行 `qodercli login` 完成登录 |
-| Node.js | ≥ 20.18.1（运行 Qoder CLI 用；Cindy 打包版自带 Node 已禁用外部 JS，会自动寻找系统 Node） |
+| Qoder CLI | 二选一：① `npm install -g @qoder-ai/qodercli`；② Qoder 官方 CLI 安装器（把原生可执行文件装到 `~/.qoder/bin/qodercli/` 并链接到 `~/.local/bin/qodercli`）。安装后在终端运行 `qodercli login` 完成登录 |
+| Node.js | ≥ 20.18.1，**仅 npm 形态需要**（运行 `bundle/qodercli.js`；Cindy 打包版自带 Node 已禁用外部 JS，会自动寻找系统 Node）。官方安装器的原生二进制不需要 Node |
 
 ## 安装
 
 从 [Releases](https://github.com/SilenceSu/cindy-qoder-plugin/releases) 下载 `qoder-x.y.z.cindy`，在 Cindy 中安装；或从源码打包：
 
 ```bash
-# 打包（.cindy 即 zip 包），产物输出到 release/ 目录
-python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.2.cindy','w',zipfile.ZIP_DEFLATED).write(
-  ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js','node/worker.cjs','README.md','README.en.md','LICENSE','assets/icon.png'])"
+# 打包（.cindy 即 zip 包，版本号自动取 ghost.json），产物输出到 release/ 目录
+python3 - <<'EOF'
+import json, zipfile
+files = ['ghost.json','main.js','qoder-acp.cjs','settings.html','settings.js',
+         'node/worker.cjs','README.md','README.en.md','LICENSE','assets/icon.png']
+v = json.load(open('ghost.json'))['version']
+with zipfile.ZipFile(f'release/qoder-{v}.cindy', 'w', zipfile.ZIP_DEFLATED) as z:
+    for f in files:
+        z.write(f, f)
+EOF
 ```
 
 ## 发布约定
@@ -48,10 +55,18 @@ python -c "import zipfile; zipfile.ZipFile('release/qoder-1.1.2.cindy','w',zipfi
 
 | 变量 | 说明 |
 |---|---|
-| `QODER_CLI_PATH` | 显式指定 `qodercli.js` 文件或 `@qoder-ai/qodercli` 包目录 |
-| `QODER_NODE_PATH` | 显式指定用于运行 Qoder CLI 的 node.exe |
+| `QODER_CLI_PATH` | 显式指定 CLI 入口：原生可执行文件、`qodercli.js`，或 `@qoder-ai/qodercli` 包目录 |
+| `QODER_NODE_PATH` | 显式指定用于运行 npm 版 `qodercli.js` 的 node.exe（原生形态无需设置） |
 
-CLI 定位顺序：`QODER_CLI_PATH` → `%APPDATA%\npm\node_modules\@qoder-ai\qodercli` → `npm root -g`。
+CLI 定位顺序（两种发行形态都会识别）：
+
+1. `QODER_CLI_PATH`
+2. `PATH` 上的 `qodercli`（npm 的 shim 会解符号链接回 `qodercli.js`；`~/.qoder/entry/qoder` 这种分发脚本会被跳过）
+3. 官方安装器固定位置：`~/.local/bin/qodercli`、`~/.qoder/bin/qodercli/qodercli`、`/usr/local/bin/qodercli`、`/opt/homebrew/bin/qodercli`（Windows 为 `%LOCALAPPDATA%\Qoder\bin\qodercli.exe` 等）
+4. `%APPDATA%\npm\node_modules\@qoder-ai\qodercli`
+5. `npm root -g` + `@qoder-ai/qodercli/bundle/qodercli.js`
+
+判定依据是文件头魔数：`'bin'`（PE / ELF / Mach-O 原生可执行文件，直接 spawn）与 `'js'`（`qodercli.js`，用 Node 运行）。
 
 ## 已知限制
 

@@ -128,6 +128,8 @@ function envCliCandidates() {
     } else {
       out.push(path.join(p, CLI_REL));
       out.push(path.join(p, 'qodercli.js'));
+      out.push(path.join(p, 'qodercli.exe'));
+      out.push(path.join(p, 'qodercli'));
     }
   }
   return out;
@@ -137,6 +139,86 @@ function defaultCliCandidates() {
   const out = [];
   const appData = process.env.APPDATA;
   if (appData) out.push(path.join(appData, 'npm', 'node_modules', PKG_PATH, CLI_REL));
+  return out;
+}
+
+// ---- CLI 形态 ----------------
+// Qoder CLI 有两种发行形态：npm 包的 bundle/qodercli.js（'js'，需系统 Node）与
+// 官方安装器的原生可执行文件（'bin'，如 ~/.qoder/bin/qodercli/qodercli-1.x.y，
+// 经 ~/.local/bin/qodercli 暴露）。只认 js 会把官装用户判成「未安装」，所以两种都探。
+
+function isExecutable(p) {
+  try {
+    if (!isFile(p)) return false;
+    if (process.platform === 'win32') return true;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readMagicKind(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, 'r');
+    const buf = Buffer.alloc(8);
+    const n = fs.readSync(fd, buf, 0, 8, 0);
+    if (n < 4) return null;
+    if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return 'bin'; // ELF
+    if (buf[0] === 0x4d && buf[1] === 0x5a) return 'bin'; // PE
+    const magic = buf.readUInt32BE(0);
+    if (magic === 0xfeedface || magic === 0xfeedfacf || magic === 0xcefaedfe
+      || magic === 0xcffaedfe || magic === 0xcafebabe || magic === 0xcafebabf) return 'bin'; // Mach-O
+    if (buf[0] === 0x23 && buf[1] === 0x21) return 'script'; // #!
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// 路径 → { cliPath, kind } 或 null；符号链接先解到真实文件
+function classifyCliFile(p) {
+  let real = p;
+  try { real = fs.realpathSync(p); } catch {}
+  if (!isFile(real)) return null;
+  if (/\.js$/i.test(real)) return { cliPath: real, kind: 'js' };
+  if (readMagicKind(real) === 'bin' && isExecutable(real)) return { cliPath: real, kind: 'bin' };
+  return null;
+}
+
+function pathCliCandidates() {
+  const out = [];
+  const exts = process.platform === 'win32'
+    ? String(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').filter(Boolean)
+    : [''];
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    const d = dir.trim().replace(/^"|"$/g, '');
+    if (!d) continue;
+    for (const ext of exts) out.push(path.join(d, 'qodercli' + ext));
+  }
+  return out;
+}
+
+function nativeFixedCandidates() {
+  const home = process.env.HOME || os.homedir();
+  const out = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      out.push(path.join(process.env.LOCALAPPDATA, 'Qoder', 'bin', 'qodercli.exe'));
+      out.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Qoder', 'bin', 'qodercli.exe'));
+    }
+    if (process.env.USERPROFILE) {
+      out.push(path.join(process.env.USERPROFILE, '.qoder', 'bin', 'qodercli', 'qodercli.exe'));
+    }
+    return out;
+  }
+  out.push(path.join(home, '.local', 'bin', 'qodercli'));
+  out.push(path.join(home, '.qoder', 'bin', 'qodercli', 'qodercli'));
+  out.push('/usr/local/bin/qodercli');
+  out.push('/opt/homebrew/bin/qodercli');
   return out;
 }
 
@@ -187,14 +269,21 @@ function npmRootGlobal(timeoutMs) {
 }
 
 async function findCli() {
-  const candidates = [...envCliCandidates(), ...defaultCliCandidates()];
-  for (const cliJs of candidates) {
-    if (isFile(cliJs)) return { cliJs, version: readPackageVersion(path.dirname(cliJs)) };
+  const candidates = [...envCliCandidates(), ...pathCliCandidates(), ...defaultCliCandidates(), ...nativeFixedCandidates()];
+  for (const candidate of candidates) {
+    const found = classifyCliFile(candidate);
+    if (found) {
+      return {
+        cliPath: found.cliPath,
+        kind: found.kind,
+        version: found.kind === 'js' ? readPackageVersion(path.dirname(found.cliPath)) : undefined,
+      };
+    }
   }
   const root = await npmRootGlobal(FIND_TIMEOUT_MS);
   if (root) {
     const cliJs = path.join(root, PKG_PATH, CLI_REL);
-    if (isFile(cliJs)) return { cliJs, version: readPackageVersion(path.dirname(cliJs)) };
+    if (isFile(cliJs)) return { cliPath: cliJs, kind: 'js', version: readPackageVersion(path.dirname(cliJs)) };
   }
   return null;
 }
@@ -220,17 +309,26 @@ function parseStatusObject(stdout) {
 }
 
 // env: 传 process.env 或其副本；不修改调用方的 env
-function runStatus(cliJs, env, timeoutMs) {
+function runStatus(cli, env, timeoutMs) {
   return new Promise((resolve) => {
-    const nodeBin = getNodeBinary();
-    if (!nodeBin) {
-      log('no usable Node.js >= 20.18 found for qodercli status');
-      resolve(null);
-      return;
+    let cmd;
+    let args;
+    if (cli.kind === 'js') {
+      const nodeBin = getNodeBinary();
+      if (!nodeBin) {
+        log('no usable Node.js >= 20.18 found for qodercli status');
+        resolve(null);
+        return;
+      }
+      cmd = nodeBin;
+      args = [cli.cliPath, 'status', '-o', 'json'];
+    } else {
+      cmd = cli.cliPath;
+      args = ['status', '-o', 'json'];
     }
     let child;
     try {
-      child = spawn(nodeBin, [cliJs, 'status', '-o', 'json'], {
+      child = spawn(cmd, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         env,
         windowsHide: true,
@@ -298,7 +396,7 @@ function dedupe(key, fn) {
 async function handleDetect() {
   const cli = await findCli();
   if (!cli) return { installed: false };
-  const status = await runStatus(cli.cliJs, process.env, STATUS_TIMEOUT_MS);
+  const status = await runStatus(cli, process.env, STATUS_TIMEOUT_MS);
   const account = status
     ? {
         loggedIn: !!status.logged_in,
@@ -308,8 +406,9 @@ async function handleDetect() {
         orgId: clampText(status.org_id),
       }
     : null;
-  const out = { installed: true, cliPath: cli.cliJs };
-  if (cli.version) out.version = cli.version;
+  const out = { installed: true, cliPath: cli.cliPath, cliKind: cli.kind };
+  const version = cli.version || (status && clampText(status.version, 64));
+  if (version) out.version = version;
   if (account) out.account = account;
   return out;
 }
@@ -324,14 +423,16 @@ function probeWithCli(cli) {
       return;
     }
 
-    const nodeBin = getNodeBinary();
-    if (!nodeBin) {
+    const nodeBin = cli.kind === 'js' ? getNodeBinary() : null;
+    if (cli.kind === 'js' && !nodeBin) {
       reject(new Error('未找到可用的 Node.js >= 20.18（运行 qodercli --acp 需要）'));
       return;
     }
+    const spawnCmd = cli.kind === 'js' ? nodeBin : cli.cliPath;
+    const spawnArgs = cli.kind === 'js' ? [cli.cliPath, '--acp'] : ['--acp'];
     let child;
     try {
-      child = spawn(nodeBin, [cli.cliJs, '--acp'], {
+      child = spawn(spawnCmd, spawnArgs, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -581,7 +682,7 @@ async function handleAccountStatus(params) {
     env = Object.assign({}, process.env);
     env.QODER_CONFIG_DIR = accountDir;
   }
-  const status = await runStatus(cli.cliJs, env, STATUS_TIMEOUT_MS);
+  const status = await runStatus(cli, env, STATUS_TIMEOUT_MS);
   return mapStatusToAccount(status);
 }
 

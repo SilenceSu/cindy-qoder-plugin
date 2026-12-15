@@ -12,8 +12,8 @@ When enabled, Cindy tasks are executed by the local Qoder CLI, consuming **Qoder
 | Dependency | Notes |
 |---|---|
 | Cindy | ≥ 0.1.155 |
-| Qoder CLI | `npm install -g @qoder-ai/qodercli`, then run `qodercli login` in a terminal |
-| Node.js | ≥ 20.18.1 |
+| Qoder CLI | Either `npm install -g @qoder-ai/qodercli`, or the official Qoder CLI installer (native binary in `~/.qoder/bin/qodercli/`, linked as `~/.local/bin/qodercli`). Then run `qodercli login` in a terminal |
+| Node.js | ≥ 20.18.1, **npm installs only** (runs `bundle/qodercli.js`). The official native binary does not need Node |
 
 ## Install
 

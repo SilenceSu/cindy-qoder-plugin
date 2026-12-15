@@ -64,7 +64,7 @@ function badge(text, ok) {
   return span;
 }
 
-function setInstall(state, version) {
+function setInstall(state, version, detectCliPath, detectCliKind) {
   const el = $('install');
   el.textContent = '';
   if (state === 'ok') {
@@ -79,6 +79,13 @@ function setInstall(state, version) {
       el.appendChild(m);
     }
     $('rowInstall').hidden = true;
+    const pathRow = $('rowPath');
+    if (detectCliPath) {
+      pathRow.hidden = false;
+      $('cliPath').textContent = detectCliPath + (detectCliKind ? '（' + detectCliKind + '）' : '');
+    } else {
+      pathRow.hidden = true;
+    }
   } else if (state === 'bad') {
     el.appendChild(badge('未安装', false));
     $('rowInstall').hidden = false;
@@ -144,7 +151,7 @@ function render(data) {
   const models = Array.isArray(data.models) ? data.models : null;
 
   if (detect && detect.detectError) setInstall('error');
-  else if (detect && detect.installed) setInstall('ok', detect.version);
+  else if (detect && detect.installed) setInstall('ok', detect.version, detect.cliPath, detect.cliKind);
   else if (detect) setInstall('bad');
   else setInstall('unknown');
 

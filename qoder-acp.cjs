@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // qoder-acp.cjs —— Qoder CLI 的 ACP 引擎入口（Cindy 每个任务直接启动一个进程）。
 //
-// 职责：定位本机安装的 qodercli → 用系统 Node 启动 `qodercli --acp`
+// 职责：定位本机安装的 qodercli → 启动 `qodercli --acp`（npm 形态用系统 Node 运行
+//       bundle/qodercli.js，官方安装器的原生形态直接执行）
 //       → 在 stdin/stdout 之间转发 ACP JSON-RPC 字节流（按行处理：仅对命中分类的
 //       error 响应注入 error.data._meta.cindy，其余行原字节透传）。
 //       远程工作区模式（--cindy-remote-workspace）下，本次启动禁用 agent 全部内置
@@ -79,13 +80,105 @@ function isFile(p) {
   }
 }
 
-// 显式指定的值既可能是 qodercli.js 文件本身，也可能是包目录
+// ---- CLI 形态 ----------------
+// Qoder CLI 有两种发行形态，定位与启动方式不同：
+//   js  ：npm 包 @qoder-ai/qodercli 的 bundle/qodercli.js，必须用系统 Node（>= 20.18）运行；
+//   bin ：官方安装器（Qoder IDE 自带 / 安装脚本）装出的原生可执行文件（如
+//         ~/.qoder/bin/qodercli/qodercli-1.x.y，经 ~/.local/bin/qodercli 暴露），直接 spawn。
+// 只认 npm 形态会让官装用户被判成「未安装」，所以两种都探。
+
+function isExecutable(p) {
+  try {
+    if (!isFile(p)) return false;
+    if (process.platform === 'win32') return true;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 只看文件头魔数：原生可执行文件 / 脚本 / 未知
+function readMagicKind(p) {
+  let fd;
+  try {
+    fd = fs.openSync(p, 'r');
+    const buf = Buffer.alloc(8);
+    const n = fs.readSync(fd, buf, 0, 8, 0);
+    if (n < 4) return null;
+    // ELF
+    if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return 'bin';
+    // PE（MZ）
+    if (buf[0] === 0x4d && buf[1] === 0x5a) return 'bin';
+    // Mach-O（32/64 位、大小端、fat）
+    const magic = buf.readUInt32BE(0);
+    if (magic === 0xfeedface || magic === 0xfeedfacf || magic === 0xcefaedfe
+      || magic === 0xcffaedfe || magic === 0xcafebabe || magic === 0xcafebabf) return 'bin';
+    // #! → shell / node 包装脚本（如 ~/.qoder/entry/qoder、npm 的 qodercli shim）
+    if (buf[0] === 0x23 && buf[1] === 0x21) return 'script';
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// 把路径判成 { cliPath, kind } 或 null；符号链接先解到真实文件
+function classifyCliFile(p) {
+  let real = p;
+  try { real = fs.realpathSync(p); } catch {}
+  if (!isFile(real)) return null;
+  if (/\.js$/i.test(real)) return { cliPath: real, kind: 'js' };
+  if (readMagicKind(real) === 'bin' && isExecutable(real)) return { cliPath: real, kind: 'bin' };
+  return null; // 脚本或未知：不是可用的 CLI 入口
+}
+
+// 显式指定的值可能是原生可执行文件、qodercli.js，也可能是包目录
 function resolveFromExplicitValue(value) {
   const p = path.resolve(value);
-  if (isFile(p)) return p;
-  const inPackage = path.join(p, CLI_RELATIVE);
-  if (isFile(inPackage)) return inPackage;
+  const direct = classifyCliFile(p);
+  if (direct) return direct;
+  for (const rel of [CLI_RELATIVE, 'qodercli.js', 'qodercli.exe', 'qodercli']) {
+    const found = classifyCliFile(path.join(p, rel));
+    if (found) return found;
+  }
   return null;
+}
+
+// PATH 上的 qodercli（npm 的 shim 会被 realpath 解析回 qodercli.js）
+function pathCliCandidates() {
+  const out = [];
+  const exts = process.platform === 'win32'
+    ? String(process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').filter(Boolean)
+    : [''];
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    const d = dir.trim().replace(/^"|"$/g, '');
+    if (!d) continue;
+    for (const ext of exts) out.push(path.join(d, 'qodercli' + ext));
+  }
+  return out;
+}
+
+// 官方安装器的固定安装位置
+function nativeFixedCandidates() {
+  const home = process.env.HOME || os.homedir();
+  const out = [];
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      out.push(path.join(process.env.LOCALAPPDATA, 'Qoder', 'bin', 'qodercli.exe'));
+      out.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Qoder', 'bin', 'qodercli.exe'));
+    }
+    if (process.env.USERPROFILE) {
+      out.push(path.join(process.env.USERPROFILE, '.qoder', 'bin', 'qodercli', 'qodercli.exe'));
+    }
+    return out;
+  }
+  out.push(path.join(home, '.local', 'bin', 'qodercli'));
+  out.push(path.join(home, '.qoder', 'bin', 'qodercli', 'qodercli'));
+  out.push('/usr/local/bin/qodercli');
+  out.push('/opt/homebrew/bin/qodercli');
+  return out;
 }
 
 function findNpmGlobalRoot() {
@@ -154,33 +247,46 @@ function resolveNodeBinary() {
   return null;
 }
 
-// 检测顺序：QODER_CLI_PATH → %APPDATA%\npm\... → `npm root -g`
+// 检测顺序：QODER_CLI_PATH → PATH 上的 qodercli（原生 / npm shim）→ 官方安装器固定位置
+//           → %APPDATA%\npm\... → `npm root -g`
 function locateCli() {
   const tried = [];
 
   const override = process.env.QODER_CLI_PATH;
-  if (override) {
-    const resolved = resolveFromExplicitValue(override);
-    if (resolved) return { cliJs: resolved, source: 'QODER_CLI_PATH' };
-    tried.push(`QODER_CLI_PATH=${override} (no qodercli.js there)`);
+  if (override && override.trim()) {
+    const resolved = resolveFromExplicitValue(override.trim());
+    if (resolved) return { ...resolved, source: 'QODER_CLI_PATH' };
+    tried.push(`QODER_CLI_PATH=${override} (no runnable qodercli there)`);
+  }
+
+  for (const candidate of pathCliCandidates()) {
+    const found = classifyCliFile(candidate);
+    if (found) return { ...found, source: 'PATH' };
+    if (isFile(candidate)) tried.push(candidate + ' (script or not executable)');
+  }
+
+  for (const candidate of nativeFixedCandidates()) {
+    const found = classifyCliFile(candidate);
+    if (found) return { ...found, source: 'official installer' };
+    tried.push(candidate);
   }
 
   if (process.env.APPDATA) {
     const appDataCli = path.join(
       process.env.APPDATA, 'npm', 'node_modules', PACKAGE_DIR, CLI_RELATIVE
     );
-    if (isFile(appDataCli)) return { cliJs: appDataCli, source: 'APPDATA default npm prefix' };
+    if (isFile(appDataCli)) return { cliPath: appDataCli, kind: 'js', source: 'APPDATA default npm prefix' };
     tried.push(appDataCli);
   }
 
   const npmRoot = findNpmGlobalRoot();
   if (npmRoot) {
     const npmCli = path.join(npmRoot, PACKAGE_DIR, CLI_RELATIVE);
-    if (isFile(npmCli)) return { cliJs: npmCli, source: 'npm root -g' };
+    if (isFile(npmCli)) return { cliPath: npmCli, kind: 'js', source: 'npm root -g' };
     tried.push(npmCli);
   }
 
-  return { cliJs: null, tried };
+  return { cliPath: null, kind: null, tried };
 }
 
 // ---- ACP 消息处理 ----
@@ -378,30 +484,38 @@ function main() {
   }
 
   const located = locateCli();
-  if (!located.cliJs) {
-    log('Qoder CLI not found (qodercli.js). Tried:');
+  if (!located.cliPath) {
+    log('Qoder CLI not found (neither the official binary nor npm qodercli.js). Tried:');
     for (const candidate of located.tried) log('  - ' + candidate);
-    log('Install it with `npm install -g @qoder-ai/qodercli`, or set QODER_CLI_PATH to qodercli.js.');
+    log('Install it with `npm install -g @qoder-ai/qodercli` or the official Qoder CLI installer, ');
+    log('or set QODER_CLI_PATH to the qodercli executable / qodercli.js.');
     process.exit(1);
   }
-  log(`using Qoder CLI: ${located.cliJs} (${located.source})`);
-
-  const nodeBin = resolveNodeBinary();
-  if (!nodeBin) {
-    log('No usable Node.js >= 20.18 found to run the Qoder CLI.');
-    log('Install Node.js from https://nodejs.org/ (or set QODER_NODE_PATH to node.exe).');
-    process.exit(1);
-  }
-  log(`using node: ${nodeBin}`);
+  log(`using Qoder CLI: ${located.cliPath} (${located.kind}, ${located.source})`);
 
   const env = { ...process.env };
   if (accountDir) env.QODER_CONFIG_DIR = accountDir;
 
   // 参数全部是常量 + 定位到的安装路径，不拼接任何用户输入
-  // 注意：用独立安装的 node.exe，不能用 process.execPath（Cindy 打包版已关 RunAsNode）
-  const agentArgs = [located.cliJs, '--acp'];
+  // js 形态：用独立安装的 node.exe，不能用 process.execPath（Cindy 打包版已关 RunAsNode）
+  // bin 形态：官方原生可执行文件，直接 spawn，不需要 Node
+  let spawnCmd;
+  const agentArgs = ['--acp'];
   if (remoteMode) agentArgs.push(...REMOTE_TOOL_ARGS); // 本次启动禁用全部内置工具
-  const agent = spawn(nodeBin, agentArgs, {
+  if (located.kind === 'js') {
+    const nodeBin = resolveNodeBinary();
+    if (!nodeBin) {
+      log('No usable Node.js >= 20.18 found to run the Qoder CLI.');
+      log('Install Node.js from https://nodejs.org/ (or set QODER_NODE_PATH to node.exe).');
+      process.exit(1);
+    }
+    log(`using node: ${nodeBin}`);
+    spawnCmd = nodeBin;
+    agentArgs.unshift(located.cliPath);
+  } else {
+    spawnCmd = located.cliPath;
+  }
+  const agent = spawn(spawnCmd, agentArgs, {
     cwd: remoteCwd || undefined,
     stdio: ['pipe', 'pipe', 'inherit'],
     env,
